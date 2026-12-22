@@ -179,6 +179,111 @@ static BIGRAMS: &[(&str, &str, u32)] = &[
     ("বাড়ি", "যাবো", 360),
 ];
 
+/// Built-in 2-word context trigram transitions: `(prev2_bn, prev1_bn, next_bn, boost)`.
+static TRIGRAMS: &[(&str, &str, &str, i32)] = &[
+    ("আমি", "তোমাকে", "ভালোবাসি", 650),
+    ("আমি", "ভালো", "আছি", 620),
+    ("আমি", "এখন", "বাড়ি", 420),
+    ("আমি", "এখন", "কাজ", 420),
+    ("তুমি", "কেমন", "আছো", 680),
+    ("আপনি", "কেমন", "আছেন", 680),
+    ("সব", "ঠিক", "আছে", 650),
+    ("কোনো", "সমস্যা", "নেই", 650),
+    ("কোনো", "সমস্যা", "নাই", 600),
+    ("অনেক", "ভালো", "লাগছে", 560),
+    ("খুব", "ভালো", "হয়েছে", 560),
+    ("আমার", "মনে", "হয়", 620),
+    ("একটা", "কথা", "ছিল", 540),
+    ("একটা", "কথা", "বলি", 540),
+    ("কি", "অবস্থা", "তোমার", 520),
+    ("তুমি", "কোথায়", "আছো", 580),
+    ("আপনি", "কোথায়", "আছেন", 580),
+    ("আবার", "দেখা", "হবে", 600),
+    ("ভালো", "থেকো", "সবাই", 460),
+    ("অনেক", "অনেক", "ধন্যবাদ", 620),
+];
+
+/// Bounded Damerau-Levenshtein edit distance (stack-allocated, zero heap allocs).
+fn damerau_bounded(a: &[u8], b: &[u8], max_dist: usize) -> Option<usize> {
+    let n = a.len();
+    let m = b.len();
+    if n == 0 || m == 0 || n > 44 || m > 44 {
+        return None;
+    }
+    if n.abs_diff(m) > max_dist {
+        return None;
+    }
+    let mut prev2 = [0usize; 46];
+    let mut prev = [0usize; 46];
+    let mut curr = [0usize; 46];
+
+    for j in 0..=m {
+        prev[j] = j;
+    }
+    for i in 1..=n {
+        curr[0] = i;
+        let mut row_min = curr[0];
+        for j in 1..=m {
+            let cost = usize::from(a[i - 1] != b[j - 1]);
+            let mut v = (prev[j] + 1).min(curr[j - 1] + 1).min(prev[j - 1] + cost);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                v = v.min(prev2[j - 2] + 1);
+            }
+            curr[j] = v;
+            if v < row_min {
+                row_min = v;
+            }
+        }
+        if row_min > max_dist {
+            return None;
+        }
+        prev2 = prev;
+        prev = curr;
+    }
+    if prev[m] <= max_dist {
+        Some(prev[m])
+    } else {
+        None
+    }
+}
+
+fn ends_with_bn_vowel_or_kar(s: &str) -> bool {
+    matches!(
+        s.chars().last(),
+        Some('া' | 'ি' | 'ী' | 'ু' | 'ূ' | 'ৃ' | 'ে' | 'ৈ' | 'ো' | 'ৌ' | 'য়' | 'অ' | 'আ' | 'ই' | 'ঈ' | 'উ' | 'ঊ' | 'এ' | 'ঐ' | 'ও' | 'ঔ')
+    )
+}
+
+fn inflect_bn(stem: &str, suffix_roman: &str) -> Option<String> {
+    match suffix_roman {
+        "er" => {
+            if ends_with_bn_vowel_or_kar(stem) {
+                Some(format!("{}র", stem))
+            } else {
+                Some(format!("{}ের", stem))
+            }
+        }
+        "r" => {
+            if ends_with_bn_vowel_or_kar(stem) {
+                Some(format!("{}র", stem))
+            } else {
+                None
+            }
+        }
+        "ke" => Some(format!("{}কে", stem)),
+        "te" => Some(format!("{}তে", stem)),
+        "ta" => Some(format!("{}টা", stem)),
+        "ti" => Some(format!("{}টি", stem)),
+        "gulo" => Some(format!("{}গুলো", stem)),
+        "guli" => Some(format!("{}গুলি", stem)),
+        "der" => Some(format!("{}দের", stem)),
+        "ra" => Some(format!("{}রা", stem)),
+        "o" => Some(format!("{}ও", stem)),
+        "i" => Some(format!("{}ই", stem)),
+        _ => None,
+    }
+}
+
 pub struct LocalAi {
     lexicon: Vec<LexEntry>,
     user_unigrams: HashMap<String, i32>,
@@ -190,6 +295,7 @@ pub struct LocalAi {
     user_vocab: HashMap<String, String>,
     prev2_word: String,
     prev_word: String,
+    recent_window: Vec<String>,
     last_committed_roman: String,
     last_committed_bn: String,
     dirty_writes: u32,
@@ -223,6 +329,7 @@ impl LocalAi {
             user_vocab: HashMap::new(),
             prev2_word: String::new(),
             prev_word: String::new(),
+            recent_window: Vec::with_capacity(8),
             last_committed_roman: String::new(),
             last_committed_bn: String::new(),
             dirty_writes: 0,
@@ -425,6 +532,10 @@ impl LocalAi {
         self.last_committed_bn = trimmed.to_string();
         self.prev2_word = std::mem::take(&mut self.prev_word);
         self.prev_word = trimmed.to_string();
+        if self.recent_window.len() >= 8 {
+            self.recent_window.remove(0);
+        }
+        self.recent_window.push(trimmed.to_string());
 
         self.dirty_writes += 1;
         if self.dirty_writes >= 8 {
@@ -469,6 +580,7 @@ impl LocalAi {
     pub fn reset_context(&mut self) {
         self.prev2_word.clear();
         self.prev_word.clear();
+        self.recent_window.clear();
         self.last_committed_bn.clear();
         self.last_committed_roman.clear();
     }
@@ -476,8 +588,13 @@ impl LocalAi {
     fn score_context_and_personal(&self, lower: &str, bn: &str) -> i32 {
         let mut bonus = 0i32;
 
-        // Trigram context boost (strongest)
+        // Trigram context boost (built-in + learned, strongest)
         if !self.prev2_word.is_empty() && !self.prev_word.is_empty() {
+            for &(p2, p1, n, boost) in TRIGRAMS {
+                if p2 == self.prev2_word && p1 == self.prev_word && n == bn {
+                    bonus += boost;
+                }
+            }
             if let Some(&cnt) = self.user_trigrams.get(&(
                 self.prev2_word.clone(),
                 self.prev_word.clone(),
@@ -485,6 +602,11 @@ impl LocalAi {
             )) {
                 bonus += cnt.clamp(-5, 25) * 140;
             }
+        }
+
+        // Recency attention window boost
+        if self.recent_window.iter().any(|w| w == bn) {
+            bonus += 55;
         }
 
         // Bigram context boost (built-in + learned)
@@ -535,7 +657,11 @@ impl LocalAi {
 
         let mut scored: Vec<(String, i32)> = Vec::new();
 
-        // 1. Score built-in expanded lexicon (precomputed skeletons -> zero per-entry alloc)
+        // 1. Score built-in expanded lexicon (exact, prefix, skeleton, + bounded Damerau-Levenshtein)
+        let allow_fuzzy = lower.len() >= 4;
+        let max_ed = if lower.len() >= 6 { 2 } else { 1 };
+        let skel_bytes = skel.as_bytes();
+
         for entry in &self.lexicon {
             if entry.bn == primary_bn {
                 continue;
@@ -550,6 +676,12 @@ impl LocalAi {
                 score = entry.freq + 1500;
             } else if entry.skel.starts_with(&skel) {
                 score = entry.freq + 700;
+            } else if allow_fuzzy
+                && entry.skel.as_bytes().first() == skel_bytes.first()
+            {
+                if let Some(dist) = damerau_bounded(skel_bytes, entry.skel.as_bytes(), max_ed) {
+                    score = entry.freq + (620 - (dist as i32) * 220);
+                }
             }
 
             if score == 0 {
@@ -558,6 +690,26 @@ impl LocalAi {
 
             score += self.score_context_and_personal(&lower, entry.bn);
             scored.push((entry.bn.to_string(), score));
+        }
+
+        // 1b. Morphological suffix inflection generator (e.g. desher, barite, manushta)
+        if lower.len() >= 4 {
+            for sfx in ["gulo", "guli", "der", "er", "ke", "te", "ta", "ti", "ra", "r", "o", "i"] {
+                if let Some(stem_rom) = lower.strip_suffix(sfx) {
+                    if stem_rom.len() >= 2 {
+                        for entry in &self.lexicon {
+                            if entry.key == stem_rom {
+                                if let Some(inflected) = inflect_bn(entry.bn, sfx) {
+                                    if inflected != primary_bn {
+                                        let s = entry.freq + 1250 + self.score_context_and_personal(&lower, &inflected);
+                                        scored.push((inflected, s));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         // 2. Score discovered personal vocabulary
@@ -635,5 +787,20 @@ mod tests {
         let sugg2 = ai.suggest("shopnil", "শপ্নিল", 6);
         assert_eq!(sugg2[1], "স্বপ্নীল");
         assert!(ai.self_corrections >= 2);
+    }
+
+    #[test]
+    fn fuzzy_typo_and_morphology_work() {
+        let ai = LocalAi::new();
+        // Typo recovery via Damerau-Levenshtein on phonetic skeleton
+        let typo = ai.suggest("dhonnbad", "ধন্ন্বাদ", 6);
+        assert!(typo.iter().any(|s| s == "ধন্যবাদ"));
+
+        // Morphological inflection generator
+        let morph = ai.suggest("boigulo", "বইগুল", 6);
+        assert!(morph.iter().any(|s| s == "বইগুলো"));
+
+        let morph2 = ai.suggest("manushta", "মানুশ্তা", 6);
+        assert!(morph2.iter().any(|s| s == "মানুষটা"));
     }
 }
