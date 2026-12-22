@@ -1054,9 +1054,9 @@ unsafe extern "system" fn suggest_wnd_proc(
                 bottom: SUGGEST_HEADER_H,
             };
             let hdr_label = if learned > 0 {
-                format!("Local AI+ ({} learned) • Drag", learned)
+                format!("Local AI Pro ({} learned) • Drag", learned)
             } else {
-                "Local AI+ • Drag / Tab / ↑↓".to_string()
+                "Local AI Pro • Drag / Tab / ↑↓".to_string()
             };
             let hdr_text = to_wide(&hdr_label);
             DrawTextW(hdc, hdr_text.as_ptr(), -1, &mut hdr_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);

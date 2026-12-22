@@ -284,8 +284,116 @@ fn inflect_bn(stem: &str, suffix_roman: &str) -> Option<String> {
     }
 }
 
+/// Curated semantic topic associations for 2-hop spreading activation.
+static TOPIC_CLUSTERS: &[&[&str]] = &[
+    &["বৃষ্টি", "মেঘ", "আকাশ", "ঠান্ডা", "চা", "খিচুড়ি", "ঝড়", "বাতাস"],
+    &["অফিস", "কাজ", "মিটিং", "প্রজেক্ট", "সময়", "কম্পিউটার", "ব্যস্ত", "রিপোর্ট", "ইমেইল"],
+    &["বাংলা", "বাংলাদেশ", "দেশ", "ভাষা", "গান", "কবিতা", "কীবোর্ড", "শহীদ", "স্বাধীন"],
+    &["ভালোবাসা", "ভালোবাসি", "মন", "হৃদয়", "স্বপ্ন", "আশা", "প্রিয়", "মায়া", "সুখ"],
+    &["খাবার", "ভাত", "মাছ", "মাংস", "চা", "পানি", "মিষ্টি", "খিদে", "রান্না", "বিরিয়ানি"],
+    &["স্কুল", "কলেজ", "বিশ্ববিদ্যালয়", "পড়াশোনা", "পরীক্ষা", "বই", "খাতা", "কলম", "শিক্ষক", "ছাত্র"],
+    &["ফোন", "মোবাইল", "ইন্টারনেট", "অ্যাপ", "মেসেজ", "ভিডিও", "ফটো", "চার্জার", "নেট"],
+    &["পরিবার", "মা", "বাবা", "ভাই", "বোন", "বন্ধু", "বাড়ি", "বাসা", "ভালো"],
+    &["সকাল", "দুপুর", "বিকেল", "সন্ধ্যা", "রাত", "আজ", "কাল", "ঘুম", "শরীর"],
+];
+
+/// Character-level Bengali trigram language model trained on the embedded corpus.
+struct CharLm {
+    trigrams: HashMap<(char, char, char), u32>,
+    bigrams: HashMap<(char, char), u32>,
+    total: u32,
+}
+
+impl CharLm {
+    fn train(lexicon: &[LexEntry]) -> Self {
+        let mut trigrams = HashMap::with_capacity(4096);
+        let mut bigrams = HashMap::with_capacity(1024);
+        let mut total = 0u32;
+
+        for entry in lexicon {
+            let weight = (entry.freq.max(100) / 100) as u32;
+            let mut prev2 = '^';
+            let mut prev1 = '^';
+            for ch in entry.bn.chars() {
+                *bigrams.entry((prev1, ch)).or_insert(0) += weight;
+                *trigrams.entry((prev2, prev1, ch)).or_insert(0) += weight;
+                total += weight;
+                prev2 = prev1;
+                prev1 = ch;
+            }
+            *bigrams.entry((prev1, '$')).or_insert(0) += weight;
+            *trigrams.entry((prev2, prev1, '$')).or_insert(0) += weight;
+        }
+
+        Self {
+            trigrams,
+            bigrams,
+            total: total.max(1),
+        }
+    }
+
+    /// Score a Bengali word's naturalness using interpolated char trigram + bigram log-likelihood.
+    fn score_word(&self, bn: &str) -> i32 {
+        let mut sum_log = 0.0f32;
+        let mut count = 0usize;
+        let mut prev2 = '^';
+        let mut prev1 = '^';
+        let tot_f = self.total as f32;
+
+        for ch in bn.chars().chain(std::iter::once('$')) {
+            let tri = self.trigrams.get(&(prev2, prev1, ch)).copied().unwrap_or(0) as f32;
+            let bi = self.bigrams.get(&(prev1, ch)).copied().unwrap_or(0) as f32;
+            let p = (0.75 * (tri / (bi + 1.0)) + 0.25 * (bi / tot_f)).max(1e-6);
+            sum_log += p.ln();
+            count += 1;
+            prev2 = prev1;
+            prev1 = ch;
+        }
+        if count == 0 {
+            return 0;
+        }
+        // Map average log-prob (~ -8.0 .. -1.0) into [0 .. 320]
+        let avg = sum_log / count as f32;
+        ((avg + 9.0) * 40.0).clamp(0.0, 320.0) as i32
+    }
+}
+
+/// Generate up to 6 plausible Avro phonetic variants for OOV Roman strings
+/// (e.g., `o`↔`O`, `t`↔`T`, `d`↔`D`, `n`↔`N`, `s`↔`sh`) for CharLM ranking.
+fn generate_phonetic_variants(roman: &str) -> Vec<String> {
+    let mut variants = Vec::with_capacity(6);
+    if roman.len() < 2 || roman.len() > 24 || !roman.is_ascii() {
+        return variants;
+    }
+    let bytes = roman.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        let alt = match b {
+            b'o' if idx > 0 => Some('O'),
+            b'i' if idx > 0 => Some('I'),
+            b'u' if idx > 0 => Some('U'),
+            b't' => Some('T'),
+            b'd' => Some('D'),
+            b'n' => Some('N'),
+            b's' => Some('S'),
+            _ => None,
+        };
+        if let Some(rep) = alt {
+            let mut v = roman.to_string();
+            v.replace_range(idx..idx + 1, &rep.to_string());
+            if !variants.contains(&v) {
+                variants.push(v);
+                if variants.len() >= 6 {
+                    break;
+                }
+            }
+        }
+    }
+    variants
+}
+
 pub struct LocalAi {
     lexicon: Vec<LexEntry>,
+    char_lm: CharLm,
     user_unigrams: HashMap<String, i32>,
     user_bigrams: HashMap<(String, String), i32>,
     user_trigrams: HashMap<(String, String, String), i32>,
@@ -298,6 +406,8 @@ pub struct LocalAi {
     recent_window: Vec<String>,
     last_committed_roman: String,
     last_committed_bn: String,
+    /// Online adaptive feature weights: `[context, topic, char_lm, personal]`.
+    weights: [f32; 4],
     dirty_writes: u32,
     pub total_commits: u32,
     pub top1_hits: u32,
@@ -320,8 +430,10 @@ impl LocalAi {
                 }
             }
         }
+        let char_lm = CharLm::train(&lexicon);
         let mut ai = Self {
             lexicon,
+            char_lm,
             user_unigrams: HashMap::new(),
             user_bigrams: HashMap::new(),
             user_trigrams: HashMap::new(),
@@ -332,6 +444,7 @@ impl LocalAi {
             recent_window: Vec::with_capacity(8),
             last_committed_roman: String::new(),
             last_committed_bn: String::new(),
+            weights: [1.0, 1.0, 1.0, 1.0],
             dirty_writes: 0,
             total_commits: 0,
             top1_hits: 0,
@@ -397,6 +510,21 @@ impl LocalAi {
                     self.top1_hits = hits.parse().unwrap_or(0);
                     self.self_corrections = corr.parse().unwrap_or(0);
                 }
+                ["W", w0, w1, w2, w3] => {
+                    if let (Ok(a), Ok(b), Ok(c), Ok(d)) = (
+                        w0.parse::<f32>(),
+                        w1.parse::<f32>(),
+                        w2.parse::<f32>(),
+                        w3.parse::<f32>(),
+                    ) {
+                        self.weights = [
+                            a.clamp(0.4, 2.5),
+                            b.clamp(0.4, 2.5),
+                            c.clamp(0.4, 2.5),
+                            d.clamp(0.4, 2.5),
+                        ];
+                    }
+                }
                 _ => {}
             }
         }
@@ -414,6 +542,10 @@ impl LocalAi {
         out.push_str(&format!(
             "M\t{}\t{}\t{}\n",
             self.total_commits, self.top1_hits, self.self_corrections
+        ));
+        out.push_str(&format!(
+            "W\t{:.3}\t{:.3}\t{:.3}\t{:.3}\n",
+            self.weights[0], self.weights[1], self.weights[2], self.weights[3]
         ));
         for (w, c) in &self.user_unigrams {
             out.push_str(&format!("U\t{}\t{}\n", w, c));
@@ -510,6 +642,25 @@ impl LocalAi {
             if let Some(rej) = rejected_top0 {
                 let rej_t = rej.trim();
                 if !rej_t.is_empty() && rej_t != trimmed {
+                    // Online perceptron-style feature weight tuning
+                    let c_ctx = self.raw_context_score(trimmed);
+                    let r_ctx = self.raw_context_score(rej_t);
+                    if c_ctx > r_ctx {
+                        self.weights[0] = (self.weights[0] + 0.05).min(2.5);
+                    } else if r_ctx > c_ctx {
+                        self.weights[0] = (self.weights[0] - 0.03).max(0.4);
+                    }
+                    let c_top = self.topic_activation(trimmed);
+                    let r_top = self.topic_activation(rej_t);
+                    if c_top > r_top {
+                        self.weights[1] = (self.weights[1] + 0.05).min(2.5);
+                    }
+                    let c_lm = self.char_lm.score_word(trimmed);
+                    let r_lm = self.char_lm.score_word(rej_t);
+                    if c_lm > r_lm {
+                        self.weights[2] = (self.weights[2] + 0.04).min(2.5);
+                    }
+
                     if !rom_lower.is_empty() {
                         let e = self
                             .user_roman_map
@@ -585,14 +736,29 @@ impl LocalAi {
         self.last_committed_roman.clear();
     }
 
-    fn score_context_and_personal(&self, lower: &str, bn: &str) -> i32 {
-        let mut bonus = 0i32;
+    fn topic_activation(&self, bn: &str) -> i32 {
+        if self.recent_window.is_empty() {
+            return 0;
+        }
+        let mut act = 0i32;
+        for cluster in TOPIC_CLUSTERS {
+            if cluster.contains(&bn) {
+                for recent in &self.recent_window {
+                    if recent != bn && cluster.contains(&recent.as_str()) {
+                        act += 110;
+                    }
+                }
+            }
+        }
+        act.min(350)
+    }
 
-        // Trigram context boost (built-in + learned, strongest)
+    fn raw_context_score(&self, bn: &str) -> i32 {
+        let mut ctx = 0i32;
         if !self.prev2_word.is_empty() && !self.prev_word.is_empty() {
             for &(p2, p1, n, boost) in TRIGRAMS {
                 if p2 == self.prev2_word && p1 == self.prev_word && n == bn {
-                    bonus += boost;
+                    ctx += boost;
                 }
             }
             if let Some(&cnt) = self.user_trigrams.get(&(
@@ -600,44 +766,48 @@ impl LocalAi {
                 self.prev_word.clone(),
                 bn.to_string(),
             )) {
-                bonus += cnt.clamp(-5, 25) * 140;
+                ctx += cnt.clamp(-5, 25) * 140;
             }
         }
-
-        // Recency attention window boost
-        if self.recent_window.iter().any(|w| w == bn) {
-            bonus += 55;
-        }
-
-        // Bigram context boost (built-in + learned)
         if !self.prev_word.is_empty() {
             for &(p, n, boost) in BIGRAMS {
                 if p == self.prev_word && n == bn {
-                    bonus += boost as i32;
+                    ctx += boost as i32;
                 }
             }
             if let Some(&cnt) = self
                 .user_bigrams
                 .get(&(self.prev_word.clone(), bn.to_string()))
             {
-                bonus += cnt.clamp(-6, 25) * 95;
+                ctx += cnt.clamp(-6, 25) * 95;
             }
         }
+        ctx
+    }
 
-        // Roman -> Bengali closed-loop reinforcement
+    fn score_context_and_personal(&self, lower: &str, bn: &str) -> i32 {
+        let ctx = self.raw_context_score(bn);
+        let topic = self.topic_activation(bn);
+        let lm = self.char_lm.score_word(bn);
+
+        let mut personal = 0i32;
+        if self.recent_window.iter().any(|w| w == bn) {
+            personal += 55;
+        }
         if let Some(&cnt) = self
             .user_roman_map
             .get(&(lower.to_string(), bn.to_string()))
         {
-            bonus += cnt.clamp(-10, 40) * 160;
+            personal += cnt.clamp(-10, 40) * 160;
         }
-
-        // Personal unigram frequency boost
         if let Some(&cnt) = self.user_unigrams.get(bn) {
-            bonus += cnt.clamp(0, 60) * 30;
+            personal += cnt.clamp(0, 60) * 30;
         }
 
-        bonus
+        (ctx as f32 * self.weights[0]
+            + topic as f32 * self.weights[1]
+            + lm as f32 * 0.45 * self.weights[2]
+            + personal as f32 * self.weights[3]) as i32
     }
 
     /// Suggest up to `max_results` Bengali candidates for the current Roman buffer,
@@ -734,6 +904,18 @@ impl LocalAi {
             }
         }
 
+        // 3. Phonetic Variant Beam + CharLM scoring for OOV / novel words
+        if roman_buf.len() >= 3 {
+            for var in generate_phonetic_variants(roman_buf) {
+                let bn = crate::avro::convert(&var);
+                if bn != primary_bn && !bn.is_empty() {
+                    let lm_score = 450 + self.char_lm.score_word(&bn) * 2
+                        + self.score_context_and_personal(&lower, &bn);
+                    scored.push((bn, lm_score));
+                }
+            }
+        }
+
         scored.sort_by(|a, b| b.1.cmp(&a.1));
 
         for (bn, _) in scored {
@@ -802,5 +984,21 @@ mod tests {
 
         let morph2 = ai.suggest("manushta", "মানুশ্তা", 6);
         assert!(morph2.iter().any(|s| s == "মানুষটা"));
+    }
+
+    #[test]
+    fn char_lm_and_topic_spreading_activation_work() {
+        let mut ai = LocalAi::new();
+        ai.reset_context();
+
+        // CharLM should prefer natural Bengali spelling over unnatural consonant clusters
+        let natural = ai.char_lm.score_word("বাংলাদেশ");
+        let unnatural = ai.char_lm.score_word("ক্ষ্ণ্প্ল");
+        assert!(natural > unnatural);
+
+        // 2-hop Topic Activation: committing "বৃষ্টি" activates "মেঘ" / "আকাশ"
+        ai.commit_word("বৃষ্টি");
+        assert!(ai.topic_activation("মেঘ") > 0);
+        assert_eq!(ai.topic_activation("কম্পিউটার"), 0);
     }
 }
