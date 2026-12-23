@@ -2,7 +2,6 @@
 
 mod avro;
 mod local_ai;
-mod ollama_ai;
 mod win32;
 
 use std::cell::RefCell;
@@ -16,7 +15,6 @@ const BANG_KEY_EXTRA_INFO: usize = 0x424B_4559; // "BKEY"
 const WM_APP_TRAY: u32 = WM_APP + 1;
 const WM_APP_MODE_CHANGED: u32 = WM_APP + 2;
 const WM_APP_SUGGEST_UPDATE: u32 = WM_APP + 3;
-const WM_APP_LLM_READY: u32 = WM_APP + 4;
 const TRAY_ICON_ID: u32 = 1;
 const TIMER_OSD_HIDE: usize = 1;
 
@@ -25,14 +23,12 @@ const CMD_OSD: usize = 1002;
 const CMD_AUTOSTART: usize = 1003;
 const CMD_AUTOCORRECT: usize = 1005;
 const CMD_SUGGEST: usize = 1006;
-const CMD_OLLAMA: usize = 1007;
 const CMD_EXIT: usize = 1004;
 
 static BN_ACTIVE: AtomicBool = AtomicBool::new(true);
 static OSD_ENABLED: AtomicBool = AtomicBool::new(true);
 static AUTOCORRECT_ENABLED: AtomicBool = AtomicBool::new(true);
 static SUGGEST_ENABLED: AtomicBool = AtomicBool::new(true);
-static OLLAMA_ENABLED: AtomicBool = AtomicBool::new(true);
 
 static mut MAIN_HWND: HWND = null_mut();
 static mut OSD_HWND: HWND = null_mut();
@@ -53,27 +49,18 @@ struct CompositionState {
     last_hwnd: HWND,
     suggestions: Vec<String>,
     selected_idx: usize,
-    req_seq: u64,
     ai: local_ai::LocalAi,
-    ollama: ollama_ai::OllamaClient,
 }
 
 impl CompositionState {
     fn new() -> Self {
-        let ollama = ollama_ai::OllamaClient::start(|| unsafe {
-            if !MAIN_HWND.is_null() {
-                PostMessageW(MAIN_HWND, WM_APP_LLM_READY, 0, 0);
-            }
-        });
         Self {
             buffer: String::with_capacity(64),
             prev_bn: String::with_capacity(128),
             last_hwnd: null_mut(),
             suggestions: Vec::with_capacity(6),
             selected_idx: 0,
-            req_seq: 0,
             ai: local_ai::LocalAi::new(),
-            ollama,
         }
     }
 
@@ -84,27 +71,10 @@ impl CompositionState {
         self.selected_idx = 0;
     }
 
-    fn trigger_ollama(&mut self) {
-        if !OLLAMA_ENABLED.load(Ordering::Relaxed) || !SUGGEST_ENABLED.load(Ordering::Relaxed) {
-            return;
-        }
-        if self.buffer.is_empty() && self.ai.prev_context_str().is_empty() {
-            return;
-        }
-        self.req_seq = self.req_seq.wrapping_add(1);
-        self.ollama.request(ollama_ai::LlmRequest {
-            seq: self.req_seq,
-            prev_context: self.ai.prev_context_str(),
-            roman_buf: self.buffer.clone(),
-            primary_bn: self.prev_bn.clone(),
-        });
-    }
-
     fn refresh_suggestions(&mut self) {
         if SUGGEST_ENABLED.load(Ordering::Relaxed) && !self.buffer.is_empty() {
             self.suggestions = self.ai.suggest(&self.buffer, &self.prev_bn, 6);
             self.selected_idx = 0;
-            self.trigger_ollama();
         } else {
             self.suggestions.clear();
             self.selected_idx = 0;
@@ -509,7 +479,6 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
             st.last_hwnd = fg;
             if kb.vkCode == VK_SPACE && SUGGEST_ENABLED.load(Ordering::Relaxed) {
                 st.suggestions = st.ai.predict_next_words(6);
-                st.trigger_ollama();
                 st.suggestions.len()
             } else {
                 0
@@ -813,7 +782,6 @@ unsafe fn show_context_menu(hwnd: HWND) {
         let bn = BN_ACTIVE.load(Ordering::Relaxed);
         let ac = AUTOCORRECT_ENABLED.load(Ordering::Relaxed);
         let sg = SUGGEST_ENABLED.load(Ordering::Relaxed);
-        let ol = OLLAMA_ENABLED.load(Ordering::Relaxed);
         let osd = OSD_ENABLED.load(Ordering::Relaxed);
         let auto = is_autostart_enabled();
 
@@ -829,13 +797,7 @@ unsafe fn show_context_menu(hwnd: HWND) {
             menu,
             MF_STRING | if sg { MF_CHECKED } else { 0 },
             CMD_SUGGEST,
-            to_wide("Suggestion Box (Local AI)").as_ptr(),
-        );
-        AppendMenuW(
-            menu,
-            MF_STRING | if ol { MF_CHECKED } else { 0 },
-            CMD_OLLAMA,
-            to_wide("Heavy AI (Ollama GPU LLM)").as_ptr(),
+            to_wide("Suggestion Box (Neural AI)").as_ptr(),
         );
         AppendMenuW(
             menu,
@@ -902,33 +864,6 @@ unsafe extern "system" fn main_wnd_proc(
             unsafe { position_and_show_suggest_box(count) };
             0
         }
-        WM_APP_LLM_READY => {
-            let count = STATE.with(|s| {
-                let mut st = s.borrow_mut();
-                if let Some(res) = st.ollama.take_if_seq(st.req_seq) {
-                    if !res.suggestions.is_empty() && SUGGEST_ENABLED.load(Ordering::Relaxed) {
-                        let mut merged = Vec::with_capacity(6);
-                        if !st.buffer.is_empty() && !st.prev_bn.is_empty() {
-                            merged.push(st.prev_bn.clone());
-                        }
-                        for w in res.suggestions {
-                            if !merged.contains(&w) && merged.len() < 6 {
-                                merged.push(w);
-                            }
-                        }
-                        for w in &st.suggestions {
-                            if !merged.contains(w) && merged.len() < 6 {
-                                merged.push(w.clone());
-                            }
-                        }
-                        st.suggestions = merged;
-                    }
-                }
-                st.suggestions.len()
-            });
-            unsafe { position_and_show_suggest_box(count) };
-            0
-        }
         WM_COMMAND => {
             let cmd = wparam & 0xFFFF;
             match cmd {
@@ -939,10 +874,6 @@ unsafe extern "system" fn main_wnd_proc(
                     if cur {
                         unsafe { hide_suggest_box() };
                     }
-                }
-                CMD_OLLAMA => {
-                    let cur = OLLAMA_ENABLED.load(Ordering::Relaxed);
-                    OLLAMA_ENABLED.store(!cur, Ordering::Relaxed);
                 }
                 CMD_AUTOCORRECT => {
                     let cur = AUTOCORRECT_ENABLED.load(Ordering::Relaxed);
@@ -1135,13 +1066,12 @@ unsafe extern "system" fn suggest_wnd_proc(
             let mut ps: PAINTSTRUCT = std::mem::zeroed();
             let hdc = BeginPaint(hwnd, &mut ps);
 
-            let (items, sel, learned, llm_model) = STATE.with(|s| {
+            let (items, sel, learned) = STATE.with(|s| {
                 let st = s.borrow();
                 (
                     st.suggestions.clone(),
                     st.selected_idx,
                     st.ai.learned_word_count(),
-                    st.ollama.model_name(),
                 )
             });
 
@@ -1186,15 +1116,7 @@ unsafe extern "system" fn suggest_wnd_proc(
                 right: SUGGEST_WIDTH - 10,
                 bottom: SUGGEST_HEADER_H,
             };
-            let hdr_label = if let Some(ref m) = llm_model {
-                if OLLAMA_ENABLED.load(Ordering::Relaxed) {
-                    format!("LLM ({}) • Alt+1..6", m)
-                } else if learned > 0 {
-                    format!("Neural AI ({} learned) • Drag", learned)
-                } else {
-                    "Neural AI • Alt+1..6 / Tab".to_string()
-                }
-            } else if learned > 0 {
+            let hdr_label = if learned > 0 {
                 format!("Neural AI ({} learned) • Drag", learned)
             } else {
                 "Neural AI • Alt+1..6 / Tab".to_string()

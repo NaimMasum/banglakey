@@ -685,11 +685,6 @@ impl LocalAi {
         self.user_unigrams.len()
     }
 
-    pub fn prev_context_str(&self) -> String {
-        let start = self.recent_window.len().saturating_sub(4);
-        self.recent_window[start..].join(" ")
-    }
-
     #[cfg(test)]
     pub fn lexicon_size(&self) -> usize {
         self.lexicon.len()
