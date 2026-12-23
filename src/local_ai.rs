@@ -391,9 +391,234 @@ fn generate_phonetic_variants(roman: &str) -> Vec<String> {
     variants
 }
 
+/// Extract consonant-only skeleton for SMS/chat Banglish matching (e.g. `kmn` -> `kmn`, `kemon` -> `kmn`).
+fn consonant_skeleton(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for (i, b) in s.as_bytes().iter().enumerate() {
+        let ch = (*b as char).to_ascii_lowercase();
+        let mapped = match ch {
+            'v' => 'b',
+            'z' => 'j',
+            'q' => 'k',
+            'w' => 'b',
+            _ => ch,
+        };
+        if i == 0 || !matches!(mapped, 'a' | 'e' | 'i' | 'o' | 'u') {
+            out.push(mapped);
+        }
+    }
+    out
+}
+
+/// 2-Layer Neural MLP Ranker (6 -> 12 -> 1 with tanh) + 16-dim Word Embeddings + Online SGD.
+struct NeuralRanker {
+    w1: [[f32; 6]; 12],
+    b1: [f32; 12],
+    w2: [f32; 12],
+    b2: f32,
+    embeddings: HashMap<String, [f32; 16]>,
+}
+
+impl NeuralRanker {
+    fn new(lexicon: &[LexEntry]) -> Self {
+        // Deterministic pseudo-random Xavier-like initialization
+        let mut w1 = [[0.0f32; 6]; 12];
+        let mut w2 = [0.0f32; 12];
+        for i in 0..12 {
+            for j in 0..6 {
+                let seed = ((i * 7 + j * 13 + 3) % 19) as f32 - 9.0;
+                w1[i][j] = seed * 0.04;
+            }
+            // Bias first hidden units toward positive feature sum
+            w1[i][0] += 0.35;
+            w1[i][1] += 0.28;
+            w1[i][2] += 0.22;
+            w2[i] = 0.25 + ((i % 5) as f32) * 0.03;
+        }
+        let mut ranker = Self {
+            w1,
+            b1: [0.0; 12],
+            w2,
+            b2: 0.0,
+            embeddings: HashMap::with_capacity(512),
+        };
+        // Seed 16-dim embeddings from TOPIC_CLUSTERS
+        for (cid, cluster) in TOPIC_CLUSTERS.iter().enumerate() {
+            for &word in *cluster {
+                let emb = ranker.get_or_init_emb(word);
+                emb[cid % 16] += 0.85;
+                emb[(cid + 5) % 16] += 0.45;
+            }
+        }
+        // Pre-seed top 200 frequent words
+        for entry in lexicon.iter().take(200) {
+            ranker.get_or_init_emb(entry.bn);
+        }
+        ranker
+    }
+
+    fn get_or_init_emb(&mut self, word: &str) -> &mut [f32; 16] {
+        self.embeddings.entry(word.to_string()).or_insert_with(|| {
+            let mut v = [0.0f32; 16];
+            let mut h: u64 = 14695981039346656037;
+            for b in word.as_bytes() {
+                h ^= *b as u64;
+                h = h.wrapping_mul(1099511628211);
+            }
+            for i in 0..16 {
+                let bits = ((h >> ((i * 4) % 56)) & 0xFF) as f32;
+                v[i] = (bits / 255.0 - 0.5) * 0.25;
+            }
+            v
+        })
+    }
+
+    fn emb_similarity(&self, a: &str, b: &str) -> f32 {
+        let (Some(ea), Some(eb)) = (self.embeddings.get(a), self.embeddings.get(b)) else {
+            return 0.0;
+        };
+        let (mut dot, mut na, mut nb) = (0.0f32, 0.0f32, 0.0f32);
+        for i in 0..16 {
+            dot += ea[i] * eb[i];
+            na += ea[i] * ea[i];
+            nb += eb[i] * eb[i];
+        }
+        if na < 1e-6 || nb < 1e-6 {
+            0.0
+        } else {
+            (dot / (na.sqrt() * nb.sqrt())).clamp(-1.0, 1.0)
+        }
+    }
+
+    fn forward(&self, x: &[f32; 6]) -> (f32, [f32; 12]) {
+        let mut h = [0.0f32; 12];
+        let mut out = self.b2;
+        for i in 0..12 {
+            let mut sum = self.b1[i];
+            for j in 0..6 {
+                sum += self.w1[i][j] * x[j];
+            }
+            let act = sum.tanh();
+            h[i] = act;
+            out += self.w2[i] * act;
+        }
+        (out, h)
+    }
+
+    /// Online SGD update: nudges MLP weights toward `x_pos` over `x_neg` and
+    /// pulls embeddings of `(prev_word, pos_word)` closer together.
+    fn train_pair(&mut self, x_pos: &[f32; 6], x_neg: &[f32; 6], prev_word: &str, pos_word: &str) {
+        let (s_pos, h_pos) = self.forward(x_pos);
+        let (s_neg, h_neg) = self.forward(x_neg);
+        let margin = 1.0 - (s_pos - s_neg);
+        if margin > 0.0 {
+            let lr = 0.03f32;
+            for i in 0..12 {
+                let d_w2 = h_pos[i] - h_neg[i];
+                let dt_pos = 1.0 - h_pos[i] * h_pos[i];
+                let dt_neg = 1.0 - h_neg[i] * h_neg[i];
+                let g_h = self.w2[i];
+                self.w2[i] = (self.w2[i] + lr * d_w2).clamp(-2.0, 2.0);
+                for j in 0..6 {
+                    let grad = g_h * (dt_pos * x_pos[j] - dt_neg * x_neg[j]);
+                    self.w1[i][j] = (self.w1[i][j] + lr * grad).clamp(-2.0, 2.0);
+                }
+                self.b1[i] = (self.b1[i] + lr * g_h * (dt_pos - dt_neg)).clamp(-1.0, 1.0);
+            }
+        }
+        if !prev_word.is_empty() && !pos_word.is_empty() {
+            let prev_emb = *self.get_or_init_emb(prev_word);
+            let pos_emb = self.get_or_init_emb(pos_word);
+            for i in 0..16 {
+                pos_emb[i] = (pos_emb[i] + 0.08 * prev_emb[i]).clamp(-2.0, 2.0);
+            }
+        }
+    }
+}
+
+/// Multi-path syllable-level Phonetic Beam Decoder (width 8) scored by CharLM.
+fn beam_decode(roman: &str, char_lm: &CharLm, max_out: usize) -> Vec<String> {
+    if roman.len() < 2 || roman.len() > 24 || !roman.is_ascii() {
+        return Vec::new();
+    }
+    let mut beam: Vec<String> = vec![String::new()];
+    let bytes = roman.as_bytes();
+    let mut i = 0;
+
+    while i < bytes.len() {
+        let rem = &roman[i..];
+        let (step, opts): (usize, &[&str]) = if rem.starts_with("sh") || rem.starts_with("Sh") {
+            (2, &["sh", "Sh"])
+        } else if rem.starts_with("oo") {
+            (2, &["u", "U", "O"])
+        } else if rem.starts_with("ee") {
+            (2, &["i", "I"])
+        } else if rem.starts_with("bh") {
+            (2, &["bh"])
+        } else if rem.starts_with("ph") {
+            (2, &["ph"])
+        } else {
+            let ch = bytes[i] as char;
+            let choices: &[&str] = match ch {
+                'o' => &["o", "O"],
+                'i' => &["i", "I"],
+                'u' => &["u", "U"],
+                't' => &["t", "T"],
+                'd' => &["d", "D"],
+                'n' => &["n", "N"],
+                's' => &["s", "sh", "Sh"],
+                'r' => &["r", "R"],
+                'v' => &["bh"],
+                _ => &[],
+            };
+            (1, choices)
+        };
+
+        let mut next_beam: Vec<(String, i32)> = Vec::new();
+        if opts.is_empty() {
+            let slice = &roman[i..i + step];
+            for b in &beam {
+                let mut cand = b.clone();
+                cand.push_str(slice);
+                let bn = crate::avro::convert(&cand);
+                let sc = char_lm.score_word(&bn);
+                next_beam.push((cand, sc));
+            }
+        } else {
+            for b in &beam {
+                for &opt in opts {
+                    let mut cand = b.clone();
+                    cand.push_str(opt);
+                    let bn = crate::avro::convert(&cand);
+                    let sc = char_lm.score_word(&bn);
+                    next_beam.push((cand, sc));
+                }
+            }
+        }
+
+        next_beam.sort_by(|a, b| b.1.cmp(&a.1));
+        next_beam.truncate(8);
+        beam = next_beam.into_iter().map(|(s, _)| s).collect();
+        i += step;
+    }
+
+    let mut out = Vec::with_capacity(max_out);
+    for rom in beam {
+        let bn = crate::avro::convert(&rom);
+        if !bn.is_empty() && !out.contains(&bn) {
+            out.push(bn);
+            if out.len() >= max_out {
+                break;
+            }
+        }
+    }
+    out
+}
+
 pub struct LocalAi {
     lexicon: Vec<LexEntry>,
     char_lm: CharLm,
+    neural: NeuralRanker,
     user_unigrams: HashMap<String, i32>,
     user_bigrams: HashMap<(String, String), i32>,
     user_trigrams: HashMap<(String, String, String), i32>,
@@ -431,9 +656,11 @@ impl LocalAi {
             }
         }
         let char_lm = CharLm::train(&lexicon);
+        let neural = NeuralRanker::new(&lexicon);
         let mut ai = Self {
             lexicon,
             char_lm,
+            neural,
             user_unigrams: HashMap::new(),
             user_bigrams: HashMap::new(),
             user_trigrams: HashMap::new(),
@@ -661,6 +888,11 @@ impl LocalAi {
                         self.weights[2] = (self.weights[2] + 0.04).min(2.5);
                     }
 
+                    // Train NeuralRanker (2-layer MLP + 16-dim embeddings) via online SGD
+                    let x_pos = self.feature_vec(&rom_lower, trimmed, 1.0);
+                    let x_neg = self.feature_vec(&rom_lower, rej_t, 1.0);
+                    self.neural.train_pair(&x_pos, &x_neg, &self.prev_word, trimmed);
+
                     if !rom_lower.is_empty() {
                         let e = self
                             .user_roman_map
@@ -785,10 +1017,32 @@ impl LocalAi {
         ctx
     }
 
+    fn feature_vec(&self, lower: &str, bn: &str, match_norm: f32) -> [f32; 6] {
+        let ctx = (self.raw_context_score(bn) as f32 / 800.0).clamp(0.0, 1.5);
+        let emb = if !self.prev_word.is_empty() {
+            self.neural.emb_similarity(&self.prev_word, bn)
+        } else {
+            0.0
+        };
+        let topic = (self.topic_activation(bn) as f32 / 350.0).clamp(0.0, 1.0);
+        let lm = (self.char_lm.score_word(bn) as f32 / 320.0).clamp(0.0, 1.0);
+        let pers = self
+            .user_unigrams
+            .get(bn)
+            .copied()
+            .unwrap_or(0)
+            .clamp(0, 60) as f32
+            / 60.0;
+        let _ = lower;
+        [match_norm, ctx, emb, topic, lm, pers]
+    }
+
     fn score_context_and_personal(&self, lower: &str, bn: &str) -> i32 {
         let ctx = self.raw_context_score(bn);
         let topic = self.topic_activation(bn);
         let lm = self.char_lm.score_word(bn);
+        let x = self.feature_vec(lower, bn, 0.8);
+        let (mlp_out, _) = self.neural.forward(&x);
 
         let mut personal = 0i32;
         if self.recent_window.iter().any(|w| w == bn) {
@@ -807,7 +1061,65 @@ impl LocalAi {
         (ctx as f32 * self.weights[0]
             + topic as f32 * self.weights[1]
             + lm as f32 * 0.45 * self.weights[2]
-            + personal as f32 * self.weights[3]) as i32
+            + personal as f32 * self.weights[3]
+            + mlp_out * 220.0) as i32
+    }
+
+    /// Zero-Char Next-Word Prediction right after pressing Space (`roman_buf` is empty).
+    pub fn predict_next_words(&self, max_results: usize) -> Vec<String> {
+        if self.prev_word.is_empty() {
+            return Vec::new();
+        }
+        let mut scored: Vec<(String, i32)> = Vec::new();
+
+        if !self.prev2_word.is_empty() {
+            for &(p2, p1, n, boost) in TRIGRAMS {
+                if p2 == self.prev2_word && p1 == self.prev_word {
+                    scored.push((n.to_string(), boost + 500));
+                }
+            }
+            for ((p2, p1, n), &cnt) in &self.user_trigrams {
+                if p2 == &self.prev2_word && p1 == &self.prev_word && cnt > 0 {
+                    scored.push((n.clone(), 450 + cnt.min(20) * 150));
+                }
+            }
+        }
+
+        for &(p, n, boost) in BIGRAMS {
+            if p == self.prev_word {
+                scored.push((n.to_string(), boost as i32 + 200));
+            }
+        }
+        for ((p, n), &cnt) in &self.user_bigrams {
+            if p == &self.prev_word && cnt > 0 {
+                scored.push((n.clone(), 250 + cnt.min(25) * 110));
+            }
+        }
+
+        // Add topic-cluster neighbors if few bigrams matched
+        if scored.len() < max_results {
+            for cluster in TOPIC_CLUSTERS {
+                if cluster.contains(&self.prev_word.as_str()) {
+                    for &w in *cluster {
+                        if w != self.prev_word {
+                            scored.push((w.to_string(), 180));
+                        }
+                    }
+                }
+            }
+        }
+
+        scored.sort_by(|a, b| b.1.cmp(&a.1));
+        let mut out = Vec::with_capacity(max_results);
+        for (w, _) in scored {
+            if out.len() >= max_results {
+                break;
+            }
+            if !out.contains(&w) {
+                out.push(w);
+            }
+        }
+        out
     }
 
     /// Suggest up to `max_results` Bengali candidates for the current Roman buffer,
@@ -827,10 +1139,11 @@ impl LocalAi {
 
         let mut scored: Vec<(String, i32)> = Vec::new();
 
-        // 1. Score built-in expanded lexicon (exact, prefix, skeleton, + bounded Damerau-Levenshtein)
+        // 1. Score built-in expanded lexicon (exact, prefix, skeleton, SMS consonant skeleton, + bounded Damerau-Levenshtein)
         let allow_fuzzy = lower.len() >= 4;
         let max_ed = if lower.len() >= 6 { 2 } else { 1 };
         let skel_bytes = skel.as_bytes();
+        let cons_skel = consonant_skeleton(&lower);
 
         for entry in &self.lexicon {
             if entry.bn == primary_bn {
@@ -846,6 +1159,8 @@ impl LocalAi {
                 score = entry.freq + 1500;
             } else if entry.skel.starts_with(&skel) {
                 score = entry.freq + 700;
+            } else if cons_skel.len() >= 3 && consonant_skeleton(entry.key) == cons_skel {
+                score = entry.freq + 1150;
             } else if allow_fuzzy
                 && entry.skel.as_bytes().first() == skel_bytes.first()
             {
@@ -904,12 +1219,21 @@ impl LocalAi {
             }
         }
 
-        // 3. Phonetic Variant Beam + CharLM scoring for OOV / novel words
+        // 3. Syllable-level Phonetic Beam Decoder + CharLM scoring for OOV / novel words
         if roman_buf.len() >= 3 {
+            for bn in beam_decode(roman_buf, &self.char_lm, 4) {
+                if bn != primary_bn && !bn.is_empty() {
+                    let lm_score = 520
+                        + self.char_lm.score_word(&bn) * 2
+                        + self.score_context_and_personal(&lower, &bn);
+                    scored.push((bn, lm_score));
+                }
+            }
             for var in generate_phonetic_variants(roman_buf) {
                 let bn = crate::avro::convert(&var);
                 if bn != primary_bn && !bn.is_empty() {
-                    let lm_score = 450 + self.char_lm.score_word(&bn) * 2
+                    let lm_score = 450
+                        + self.char_lm.score_word(&bn) * 2
                         + self.score_context_and_personal(&lower, &bn);
                     scored.push((bn, lm_score));
                 }
@@ -1000,5 +1324,24 @@ mod tests {
         ai.commit_word("বৃষ্টি");
         assert!(ai.topic_activation("মেঘ") > 0);
         assert_eq!(ai.topic_activation("কম্পিউটার"), 0);
+    }
+
+    #[test]
+    fn neural_ranker_beam_and_zero_char_next_word() {
+        let mut ai = LocalAi::new();
+        ai.reset_context();
+
+        // SMS Banglish consonant skeleton
+        let sms = ai.suggest("kmn", "ক্ম্ন", 6);
+        assert!(sms.iter().any(|s| s == "কেমন"));
+
+        // Zero-char next-word prediction after "কেমন"
+        ai.commit_word("কেমন");
+        let next = ai.predict_next_words(6);
+        assert!(next.iter().any(|s| s == "আছো"));
+
+        // Phonetic Beam Decoder generates multiple valid candidates
+        let beamed = beam_decode("kotha", &ai.char_lm, 4);
+        assert!(!beamed.is_empty());
     }
 }

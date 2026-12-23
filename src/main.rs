@@ -316,6 +316,41 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
 
     // Reset composition if user switched window or holds shortcut modifiers
     let fg = unsafe { GetForegroundWindow() };
+    // Quick-pick suggestion via Alt + 1..6
+    if alt_down && !ctrl_down && !win_down && (0x31..=0x36).contains(&kb.vkCode) {
+        let idx = (kb.vkCode - 0x31) as usize;
+        let next_count = STATE.with(|s| {
+            let mut st = s.borrow_mut();
+            if idx < st.suggestions.len() {
+                let rom = st.buffer.clone();
+                let chosen = st.suggestions[idx].clone();
+                let top0 = st.suggestions.first().cloned();
+                let zero_char = st.buffer.is_empty();
+                if zero_char {
+                    let with_space = format!("{} ", chosen);
+                    let u16s: Vec<u16> = with_space.encode_utf16().collect();
+                    unsafe { send_diff(0, &u16s) };
+                } else {
+                    let (bs, add) = avro::minimal_utf16_diff(&st.prev_bn, &chosen);
+                    unsafe { send_diff(bs, &add) };
+                }
+                st.ai.commit_with_feedback(&rom, &chosen, idx, top0.as_deref());
+                st.clear();
+                st.last_hwnd = fg;
+                if zero_char && SUGGEST_ENABLED.load(Ordering::Relaxed) {
+                    st.suggestions = st.ai.predict_next_words(6);
+                    return Some(st.suggestions.len());
+                }
+                return Some(0);
+            }
+            None
+        });
+        if let Some(cnt) = next_count {
+            unsafe { update_suggest_box(cnt) };
+            return 1;
+        }
+    }
+
     if ctrl_down || alt_down || win_down {
         STATE.with(|s| {
             let mut st = s.borrow_mut();
@@ -341,10 +376,12 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
                         st.selected_idx - 1
                     };
                 }
-                let chosen = st.suggestions[st.selected_idx].clone();
-                let (bs, add) = avro::minimal_utf16_diff(&st.prev_bn, &chosen);
-                st.prev_bn = chosen;
-                unsafe { send_diff(bs, &add) };
+                if !st.buffer.is_empty() {
+                    let chosen = st.suggestions[st.selected_idx].clone();
+                    let (bs, add) = avro::minimal_utf16_diff(&st.prev_bn, &chosen);
+                    st.prev_bn = chosen;
+                    unsafe { send_diff(bs, &add) };
+                }
                 st.suggestions.len()
             } else {
                 0
@@ -357,23 +394,36 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
     }
 
     if kb.vkCode == VK_TAB {
-        let accepted = STATE.with(|s| {
+        let next_count = STATE.with(|s| {
             let mut st = s.borrow_mut();
             if !st.suggestions.is_empty() {
                 let rom = st.buffer.clone();
-                let word = st.prev_bn.clone();
                 let sel = st.selected_idx;
                 let top0 = st.suggestions.first().cloned();
+                let zero_char = st.buffer.is_empty();
+                let word = if zero_char {
+                    let chosen = st.suggestions[sel].clone();
+                    let with_space = format!("{} ", chosen);
+                    let u16s: Vec<u16> = with_space.encode_utf16().collect();
+                    unsafe { send_diff(0, &u16s) };
+                    chosen
+                } else {
+                    st.prev_bn.clone()
+                };
                 st.ai.commit_with_feedback(&rom, &word, sel, top0.as_deref());
                 st.clear();
                 st.last_hwnd = fg;
-                true
+                if zero_char && SUGGEST_ENABLED.load(Ordering::Relaxed) {
+                    st.suggestions = st.ai.predict_next_words(6);
+                    return Some(st.suggestions.len());
+                }
+                Some(0)
             } else {
-                false
+                None
             }
         });
-        if accepted {
-            unsafe { hide_suggest_box() };
+        if let Some(cnt) = next_count {
+            unsafe { update_suggest_box(cnt) };
             return 1;
         }
     }
@@ -412,7 +462,7 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
 
     // Word breakers / navigation keys
     if is_word_breaker(kb.vkCode) {
-        STATE.with(|s| {
+        let next_count = STATE.with(|s| {
             let mut st = s.borrow_mut();
             if (kb.vkCode == VK_SPACE || kb.vkCode == VK_RETURN) && !st.prev_bn.is_empty() {
                 let rom = st.buffer.clone();
@@ -427,8 +477,14 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
             }
             st.clear();
             st.last_hwnd = fg;
+            if kb.vkCode == VK_SPACE && SUGGEST_ENABLED.load(Ordering::Relaxed) {
+                st.suggestions = st.ai.predict_next_words(6);
+                st.suggestions.len()
+            } else {
+                0
+            }
         });
-        unsafe { hide_suggest_box() };
+        unsafe { update_suggest_box(next_count) };
         return unsafe { CallNextHookEx(KB_HOOK, code, wparam, lparam) };
     }
 
@@ -950,8 +1006,15 @@ unsafe extern "system" fn suggest_wnd_proc(
                         let rom = st.buffer.clone();
                         let chosen = st.suggestions[idx].clone();
                         let top0 = st.suggestions.first().cloned();
-                        let (bs, add) = avro::minimal_utf16_diff(&st.prev_bn, &chosen);
-                        unsafe { send_diff(bs, &add) };
+                        let zero_char = st.buffer.is_empty();
+                        if zero_char {
+                            let with_space = format!("{} ", chosen);
+                            let u16s: Vec<u16> = with_space.encode_utf16().collect();
+                            unsafe { send_diff(0, &u16s) };
+                        } else {
+                            let (bs, add) = avro::minimal_utf16_diff(&st.prev_bn, &chosen);
+                            unsafe { send_diff(bs, &add) };
+                        }
                         st.ai.commit_with_feedback(&rom, &chosen, idx, top0.as_deref());
                         st.clear();
                         true
