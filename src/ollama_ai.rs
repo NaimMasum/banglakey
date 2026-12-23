@@ -23,6 +23,7 @@ pub struct LlmRequest {
 #[derive(Clone)]
 pub struct LlmResult {
     pub seq: u64,
+    #[allow(dead_code)]
     pub model: String,
     pub suggestions: Vec<String>,
 }
@@ -46,6 +47,9 @@ impl OllamaClient {
             let mut cached_model = discover_model();
             if let Ok(mut g) = model_bg.lock() {
                 *g = cached_model.clone();
+            }
+            if let Some(ref m) = cached_model {
+                warmup_model(m);
             }
 
             while let Ok(mut req) = rx.recv() {
@@ -216,26 +220,34 @@ fn extract_json_string_field(json: &str, key: &str) -> Option<String> {
     Some(out)
 }
 
+fn warmup_model(model: &str) {
+    let body = format!(
+        "{{\"model\":\"{}\",\"prompt\":\"hi\",\"stream\":false,\"keep_alive\":\"15m\",\"options\":{{\"num_predict\":1}}}}",
+        json_escape(model)
+    );
+    let _ = http_request("POST", "/api/generate", Some(&body), 30000);
+}
+
 fn query_ollama(model: &str, req: &LlmRequest) -> Option<Vec<String>> {
     let prompt = if req.roman_buf.is_empty() {
         format!(
-            "You are a Bengali keyboard predictor. Previous Bengali words: \"{}\". Predict 4 most likely single Bengali next words separated by commas only. No explanation.",
+            "Predict 4 likely Bengali next words (comma-separated, no explanation).\nContext: \"আমি\" -> তোমাকে, ভালো, এখন, যাচ্ছি\nContext: \"কেমন\" -> আছো, আছেন, লাগছে, আছিস\nContext: \"{}\" ->",
             req.prev_context
         )
     } else {
         format!(
-            "You are a Bengali Avro phonetic keyboard. Previous Bengali words: \"{}\". Current Romanized Banglish input: \"{}\" (Avro guess: \"{}\"). Output 4 best matching single Bengali words separated by commas only. No explanation.",
+            "Convert Banglish prefix to 4 Bengali words (comma-separated, no explanation).\nContext: \"আমি\" | Banglish: \"val\" -> ভালো, ভালোবাসি, ভালোবাসা, ভালোভাবে\nContext: \"কেমন\" | Banglish: \"a\" -> আছো, আছেন, আছি, আজ\nContext: \"{}\" | Banglish: \"{}\" (Avro: \"{}\") ->",
             req.prev_context, req.roman_buf, req.primary_bn
         )
     };
 
     let body = format!(
-        "{{\"model\":\"{}\",\"prompt\":\"{}\",\"stream\":false,\"options\":{{\"temperature\":0.2,\"num_predict\":28}}}}",
+        "{{\"model\":\"{}\",\"prompt\":\"{}\",\"stream\":false,\"keep_alive\":\"15m\",\"options\":{{\"temperature\":0.2,\"num_predict\":24,\"stop\":[\"\\n\"]}}}}",
         json_escape(model),
         json_escape(&prompt)
     );
 
-    let resp = http_request("POST", "/api/generate", Some(&body), 2500)?;
+    let resp = http_request("POST", "/api/generate", Some(&body), 4000)?;
     let text = extract_json_string_field(&resp, "response")?;
     let mut out = Vec::new();
     for part in text.split(|c| c == ',' || c == '\n' || c == '।') {
